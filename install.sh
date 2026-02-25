@@ -230,6 +230,278 @@ EOF
     echo -e "${GREEN}✅ tmux 配置完成${NC}"
 }
 
+setup_project_config() {
+    echo -e "${YELLOW}⏳ 创建项目配置文件...${NC}"
+
+    if [[ ! -f ~/.ccr-projects ]]; then
+        cat > ~/.ccr-projects << 'EOF'
+# ============================================
+# Claude Code Phone Remote - 项目配置
+# ============================================
+# 格式: 项目名称=项目路径
+# 示例:
+# myproject=/Users/username/projects/myproject
+# work=/Users/username/work/project
+
+# 默认项目（当不指定项目名称时使用）
+default=~
+
+# 在此添加你的项目:
+EOF
+        echo -e "${GREEN}✅ 项目配置文件已创建: ~/.ccr-projects${NC}"
+    else
+        echo -e "${GREEN}✅ 项目配置文件已存在${NC}"
+    fi
+}
+
+setup_ccr_script() {
+    echo -e "${YELLOW}⏳ 安装 ccr 命令脚本...${NC}"
+
+    # 创建 ccr 脚本
+    cat > /tmp/ccr << 'EOF'
+#!/bin/bash
+
+# Claude Code Phone Remote - 主启动脚本
+# 支持多项目管理
+
+set -e
+
+CONFIG_FILE="$HOME/.ccr-projects"
+
+# 颜色定义
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+# 显示帮助
+show_help() {
+    cat << 'HELP'
+Claude Code Phone Remote - 多项目启动工具
+
+用法: ccr [选项] [项目名称|路径]
+
+选项:
+  -h, --help          显示帮助信息
+  -l, --list          列出所有配置的项目
+  -a, --add <名称> <路径>  添加项目到配置
+  -r, --remove <名称>      从配置中删除项目
+  -c, --connect <名称>     连接到指定项目的会话（从手机恢复时使用）
+
+参数:
+  项目名称             在 ~/.ccr-projects 中配置的项目名称
+  路径                直接指定项目路径
+
+示例:
+  ccr                          启动默认项目（home 目录）
+  ccr myproject               启动名为 myproject 的项目
+  ccr /path/to/project        启动指定路径的项目
+  ccr --add myproject ~/projects/myproject   添加项目配置
+  ccr --list                  列出所有配置的项目
+  ccr --connect myproject     连接到 myproject 的现有会话
+
+HELP
+}
+
+# 加载项目配置
+load_projects() {
+    declare -gA PROJECTS
+    PROJECTS["default"]="~"
+
+    if [[ -f "$CONFIG_FILE" ]]; then
+        while IFS='=' read -r name path; do
+            # 跳过注释和空行
+            [[ "$name" =~ ^[[:space:]]*# ]] && continue
+            [[ -z "$name" ]] && continue
+            # 去除首尾空格
+            name=$(echo "$name" | xargs)
+            path=$(echo "$path" | xargs)
+            [[ -n "$name" && -n "$path" ]] && PROJECTS["$name"]="$path"
+        done < "$CONFIG_FILE"
+    fi
+}
+
+# 列出所有项目
+list_projects() {
+    echo -e "${BLUE}已配置的项目:${NC}"
+    echo ""
+    printf "  %-20s %s\n" "名称" "路径"
+    printf "  %-20s %s\n" "--------------------" "------------------------------"
+    for name in "${!PROJECTS[@]}"; do
+        printf "  %-20s %s\n" "$name" "${PROJECTS[$name]}"
+    done
+    echo ""
+    echo -e "${YELLOW}提示: 编辑 ~/.ccr-projects 添加更多项目${NC}"
+}
+
+# 添加项目
+add_project() {
+    local name="$1"
+    local path="$2"
+
+    if [[ -z "$name" || -z "$path" ]]; then
+        echo -e "${RED}❌ 错误: 请提供项目名称和路径${NC}"
+        echo "用法: ccr --add <名称> <路径>"
+        exit 1
+    fi
+
+    # 展开路径中的 ~
+    path="${path/#\~/$HOME}"
+
+    if [[ ! -d "$path" ]]; then
+        echo -e "${YELLOW}⚠️  警告: 路径不存在: $path${NC}"
+        read -p "是否继续添加? (y/n) " -n 1 -r
+        echo
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            exit 1
+        fi
+    fi
+
+    # 添加到配置文件
+    echo "$name=$path" >> "$CONFIG_FILE"
+    echo -e "${GREEN}✅ 已添加项目: $name -> $path${NC}"
+}
+
+# 删除项目
+remove_project() {
+    local name="$1"
+
+    if [[ -z "$name" ]]; then
+        echo -e "${RED}❌ 错误: 请提供项目名称${NC}"
+        exit 1
+    fi
+
+    if [[ "$name" == "default" ]]; then
+        echo -e "${RED}❌ 不能删除默认项目${NC}"
+        exit 1
+    fi
+
+    if grep -q "^$name=" "$CONFIG_FILE" 2>/dev/null; then
+        # 使用 sed 删除对应行
+        sed -i.bak "/^$name=/d" "$CONFIG_FILE" && rm -f "$CONFIG_FILE.bak"
+        echo -e "${GREEN}✅ 已删除项目: $name${NC}"
+    else
+        echo -e "${RED}❌ 项目不存在: $name${NC}"
+        exit 1
+    fi
+}
+
+# 启动 Claude Code
+launch_ccr() {
+    local project="$1"
+    local dir=""
+    local session_name=""
+
+    # 确定项目目录和会话名
+    if [[ -z "$project" ]]; then
+        dir="${PROJECTS[\"default\"]}"
+        session_name="claude-code"
+    elif [[ -d "$project" ]]; then
+        # 直接指定了路径
+        dir="$project"
+        session_name="claude-code-$(basename "$project")"
+    elif [[ -n "${PROJECTS[$project]}" ]]; then
+        # 使用配置的项目
+        dir="${PROJECTS[$project]}"
+        session_name="claude-code-$project"
+    else
+        echo -e "${RED}❌ 未知项目: $project${NC}"
+        echo "运行 'ccr --list' 查看可用项目"
+        exit 1
+    fi
+
+    # 展开路径中的 ~
+    dir="${dir/#\~/$HOME}"
+
+    # 检查目录是否存在
+    if [[ ! -d "$dir" ]]; then
+        echo -e "${RED}❌ 目录不存在: $dir${NC}"
+        exit 1
+    fi
+
+    # 启动 tmux 会话
+    echo -e "${GREEN}🚀 启动 Claude Code: $project${NC}"
+    echo -e "${BLUE}📂 项目目录: $dir${NC}"
+    echo -e "${YELLOW}📱 会话名称: $session_name${NC}"
+    echo ""
+
+    tmux new-session -A -s "$session_name" -c "$dir" "claude"
+}
+
+# 连接到现有会话
+connect_session() {
+    local project="$1"
+    local session_name=""
+
+    if [[ -z "$project" ]]; then
+        session_name="claude-code"
+    elif [[ -n "${PROJECTS[$project]}" ]]; then
+        session_name="claude-code-$project"
+    else
+        # 尝试直接作为会话名
+        session_name="claude-code-$project"
+    fi
+
+    echo -e "${GREEN}🔗 连接到会话: $session_name${NC}"
+    tmux attach -t "$session_name" 2>/dev/null || {
+        echo -e "${RED}❌ 会话不存在: $session_name${NC}"
+        echo "运行 'ccr $project' 先创建会话"
+        exit 1
+    }
+}
+
+# 主程序
+main() {
+    # 加载项目配置
+    load_projects
+
+    # 解析参数
+    case "${1:-}" in
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        -l|--list)
+            list_projects
+            exit 0
+            ;;
+        -a|--add)
+            add_project "$2" "$3"
+            exit 0
+            ;;
+        -r|--remove)
+            remove_project "$2"
+            exit 0
+            ;;
+        -c|--connect)
+            connect_session "$2"
+            exit 0
+            ;;
+        "")
+            launch_ccr ""
+            ;;
+        -*)
+            echo -e "${RED}❌ 未知选项: $1${NC}"
+            show_help
+            exit 1
+            ;;
+        *)
+            launch_ccr "$1"
+            ;;
+    esac
+}
+
+main "$@"
+EOF
+
+    # 安装脚本到 /usr/local/bin
+    chmod +x /tmp/ccr
+    sudo mv /tmp/ccr /usr/local/bin/ccr
+
+    echo -e "${GREEN}✅ ccr 命令已安装到 /usr/local/bin/ccr${NC}"
+}
+
 setup_aliases() {
     echo -e "${YELLOW}⏳ 设置快捷命令...${NC}"
 
@@ -255,9 +527,8 @@ setup_aliases() {
 # Claude Code Phone Remote - 快捷命令
 # ============================================
 
-# 启动 Claude Code（tmux 会话）
-alias ccr='tmux new-session -A -s claude-code -c ~ "claude"'
-alias claude-code-remote='ccr'
+# Claude Code 多项目远程启动工具
+# 使用: ccr [项目名称] 或 ccr --help 查看帮助
 
 # tmux 常用快捷命令
 alias tma='tmux attach -t'           # 连接会话: tma claude-code
@@ -265,8 +536,8 @@ alias tmn='tmux new-session -s'      # 新建会话: tmn mysession
 alias tml='tmux list-sessions'       # 列出会话
 alias tmk='tmux kill-session -t'     # 结束会话: tmk claude-code
 
-# 快速连接到 claude-code 会话
-alias cc-connect='tmux attach -t claude-code'
+# 快速连接到项目的会话
+alias cc-connect='ccr --connect'
 EOF
         echo -e "${GREEN}✅ 快捷命令已添加到 $SHELL_RC${NC}"
     else
@@ -301,9 +572,17 @@ print_next_steps() {
     echo "   - 密码: 你的电脑密码"
     echo ""
     echo "💻 在电脑上使用："
-    echo "   ${YELLOW}ccr${NC}          - 启动 Claude Code 远程会话"
-    echo "   ${YELLOW}tml${NC}          - 列出所有 tmux 会话"
-    echo "   ${YELLOW}cc-connect${NC}   - 连接到已有会话"
+    echo ""
+    echo "   ${YELLOW}ccr${NC}                          启动默认项目（home 目录）"
+    echo "   ${YELLOW}ccr --add myproject ~/projects/myproject${NC}  添加新项目"
+    echo "   ${YELLOW}ccr --list${NC}                     列出所有配置的项目"
+    echo "   ${YELLOW}ccr myproject${NC}                  启动指定项目"
+    echo "   ${YELLOW}ccr --connect myproject${NC}        从手机连接到项目会话"
+    echo "   ${YELLOW}tml${NC}                            列出所有 tmux 会话"
+    echo ""
+    echo "📝 配置文件："
+    echo "   项目配置: ~/.ccr-projects"
+    echo "   编辑此文件可手动添加/修改项目"
     echo ""
     echo "📖 更多详情请查看 README.md"
     echo ""
@@ -340,6 +619,8 @@ install_tmux
 install_tailscale
 configure_ssh
 configure_tmux
+setup_project_config
+setup_ccr_script
 setup_aliases
 
 # 完成
