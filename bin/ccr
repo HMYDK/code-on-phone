@@ -1,0 +1,502 @@
+#!/bin/bash
+# ============================================
+# Claude Code Phone Remote - 主启动脚本
+# ============================================
+
+set -euo pipefail
+
+# 获取脚本所在目录
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# 加载共享库
+if [[ -f "${SCRIPT_DIR}/../lib/common.sh" ]]; then
+    source "${SCRIPT_DIR}/../lib/common.sh"
+elif [[ -f "${HOME}/.ccr/lib/common.sh" ]]; then
+    source "${HOME}/.ccr/lib/common.sh"
+else
+    # 内嵌最小化版本
+    CCR_VERSION="1.1.0"
+    CCR_CONFIG_FILE="${HOME}/.ccr-projects"
+    RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
+    error() { echo -e "${RED}❌ $*${NC}" >&2; }
+    success() { echo -e "${GREEN}✅ $*${NC}"; }
+    warn() { echo -e "${YELLOW}⚠️  $*${NC}"; }
+    info() { echo -e "${BLUE}ℹ️  $*${NC}"; }
+fi
+
+# ============================================
+# 显示帮助
+# ============================================
+
+show_help() {
+    cat << 'HELP'
+Claude Code Phone Remote - 多项目启动工具
+
+用法: ccr [选项] [项目名称|路径]
+
+选项:
+  -h, --help              显示帮助信息
+  -l, --list              列出所有配置的项目
+  -a, --add <名称> <路径>  添加项目到配置
+  -r, --remove <名称>      从配置中删除项目
+  -c, --connect <名称>     连接到指定项目的会话
+  -u, --update            检查并更新 ccr 到最新版本
+  -v, --version           显示版本信息
+
+参数:
+  项目名称                 在 ~/.ccr-projects 中配置的项目名称
+  路径                    直接指定项目路径
+
+示例:
+  ccr                          启动默认项目（home 目录）
+  ccr myproject               启动名为 myproject 的项目
+  ccr /path/to/project        启动指定路径的项目
+  ccr --add myproject ~/projects/myproject   添加项目配置
+  ccr --list                  列出所有配置的项目
+  ccr --connect myproject     连接到 myproject 的现有会话
+
+HELP
+}
+
+show_version() {
+    echo "Claude Code Phone Remote (ccr) version ${CCR_VERSION:-unknown}"
+}
+
+# ============================================
+# 项目配置管理
+# ============================================
+
+declare -gA PROJECTS
+
+load_projects() {
+    PROJECTS["default"]="~"
+
+    if [[ ! -f "$CCR_CONFIG_FILE" ]]; then
+        return 0
+    fi
+
+    # 校验配置
+    if type validate_project_config &>/dev/null; then
+        if ! validate_project_config "$CCR_CONFIG_FILE"; then
+            error "配置文件格式错误，请检查: $CCR_CONFIG_FILE"
+            return 1
+        fi
+    fi
+
+    local line_num=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ((line_num++))
+
+        # 跳过空行和注释
+        [[ -z "$line" ]] && continue
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+        # 解析 key=value
+        if [[ "$line" =~ ^([a-zA-Z0-9_-]+)=(.+)$ ]]; then
+            local name="${BASH_REMATCH[1]}"
+            local path="${BASH_REMATCH[2]}"
+            # 去除首尾空格
+            name=$(echo "$name" | xargs)
+            path=$(echo "$path" | xargs)
+            [[ -n "$name" && -n "$path" ]] && PROJECTS["$name"]="$path"
+        fi
+    done < "$CCR_CONFIG_FILE"
+
+    return 0
+}
+
+list_projects() {
+    info "已配置的项目:"
+    echo ""
+    printf "  %-20s %s\n" "名称" "路径"
+    printf "  %-20s %s\n" "--------------------" "------------------------------"
+
+    # 按名称排序输出
+    local names=()
+    for name in "${!PROJECTS[@]}"; do
+        names+=("$name")
+    done
+    IFS=$'\n' names=($(sort <<<"${names[*]}")); unset IFS
+
+    for name in "${names[@]}"; do
+        printf "  %-20s %s\n" "$name" "${PROJECTS[$name]}"
+    done
+
+    echo ""
+    warn "提示: 编辑 ~/.ccr-projects 添加更多项目"
+}
+
+add_project() {
+    local name="$1"
+    local path="$2"
+
+    if [[ -z "$name" || -z "$path" ]]; then
+        error "请提供项目名称和路径"
+        echo "用法: ccr --add <名称> <路径>"
+        return 1
+    fi
+
+    # 验证项目名称
+    if [[ ! "$name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+        error "项目名称只能包含字母、数字、下划线和连字符"
+        return 1
+    fi
+
+    # 展开路径中的 ~
+    path="${path/#\~/$HOME}"
+
+    # 检查路径是否存在
+    if [[ ! -d "$path" ]]; then
+        warn "路径不存在: $path"
+        read -p "是否继续添加? (y/n) " -n 1 -r
+        echo
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            return 1
+        fi
+    fi
+
+    # 检查是否已存在
+    if [[ -n "${PROJECTS[$name]:-}" ]]; then
+        warn "项目 '$name' 已存在，路径: ${PROJECTS[$name]}"
+        read -p "是否覆盖? (y/n) " -n 1 -r
+        echo
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            return 1
+        fi
+        # 删除旧配置
+        remove_project "$name" &>/dev/null || true
+    fi
+
+    # 创建配置文件（如果不存在）
+    if [[ ! -f "$CCR_CONFIG_FILE" ]]; then
+        cat > "$CCR_CONFIG_FILE" << 'EOF'
+# ============================================
+# Claude Code Phone Remote - 项目配置
+# ============================================
+# 格式: 项目名称=项目路径
+# 示例:
+# myproject=/Users/username/projects/myproject
+# work=/Users/username/work/project
+
+# 默认项目（当不指定项目名称时使用）
+default=~
+
+# 在此添加你的项目:
+EOF
+    fi
+
+    # 添加到配置文件
+    echo "$name=$path" >> "$CCR_CONFIG_FILE"
+    success "已添加项目: $name -> $path"
+
+    if type log_info &>/dev/null; then
+        log_info "添加项目: $name=$path"
+    fi
+}
+
+remove_project() {
+    local name="$1"
+
+    if [[ -z "$name" ]]; then
+        error "请提供项目名称"
+        return 1
+    fi
+
+    if [[ "$name" == "default" ]]; then
+        error "不能删除默认项目"
+        return 1
+    fi
+
+    if [[ ! -f "$CCR_CONFIG_FILE" ]]; then
+        error "配置文件不存在"
+        return 1
+    fi
+
+    if grep -q "^${name}=" "$CCR_CONFIG_FILE" 2>/dev/null; then
+        # 创建临时文件
+        local temp_file
+        temp_file=$(mktemp)
+        grep -v "^${name}=" "$CCR_CONFIG_FILE" > "$temp_file" || true
+        mv "$temp_file" "$CCR_CONFIG_FILE"
+        success "已删除项目: $name"
+
+        if type log_info &>/dev/null; then
+            log_info "删除项目: $name"
+        fi
+    else
+        error "项目不存在: $name"
+        return 1
+    fi
+}
+
+# ============================================
+# 会话管理
+# ============================================
+
+get_session_name() {
+    local project="$1"
+
+    if [[ -z "$project" ]]; then
+        echo "claude-code"
+    else
+        echo "claude-code-$project"
+    fi
+}
+
+launch_ccr() {
+    local project="${1:-}"
+    local dir=""
+    local session_name=""
+
+    # 确定项目目录和会话名
+    if [[ -z "$project" ]]; then
+        dir="${PROJECTS["default"]}"
+        session_name=$(get_session_name "")
+    elif [[ -d "$project" ]]; then
+        # 直接指定了路径
+        dir="$project"
+        session_name=$(get_session_name "$(basename "$project")")
+    elif [[ -n "${PROJECTS[$project]:-}" ]]; then
+        # 使用配置的项目
+        dir="${PROJECTS[$project]}"
+        session_name=$(get_session_name "$project")
+    else
+        error "未知项目: $project"
+        info "运行 'ccr --list' 查看可用项目"
+        return 1
+    fi
+
+    # 展开路径中的 ~
+    dir="${dir/#\~/$HOME}"
+
+    # 检查目录是否存在
+    if [[ ! -d "$dir" ]]; then
+        error "目录不存在: $dir"
+        return 1
+    fi
+
+    # 检查 Claude Code 是否安装
+    if ! command -v claude &> /dev/null; then
+        error "未检测到 Claude Code CLI"
+        info "请先安装 Claude Code: https://github.com/anthropics/claude-code"
+        return 1
+    fi
+
+    # 检查 tmux 是否安装
+    if ! command -v tmux &> /dev/null; then
+        error "未检测到 tmux"
+        info "请先安装 tmux"
+        return 1
+    fi
+
+    # 启动 tmux 会话
+    success "启动 Claude Code: ${project:-default}"
+    info "项目目录: $dir"
+    info "会话名称: $session_name"
+    echo ""
+
+    if type log_info &>/dev/null; then
+        log_info "启动会话: $session_name, 目录: $dir"
+    fi
+
+    exec tmux new-session -A -s "$session_name" -c "$dir" "claude"
+}
+
+connect_session() {
+    local project="${1:-}"
+    local session_name=""
+
+    session_name=$(get_session_name "$project")
+
+    # 检查 tmux 是否安装
+    if ! command -v tmux &> /dev/null; then
+        error "未检测到 tmux"
+        return 1
+    fi
+
+    # 检查会话是否存在
+    if ! tmux has-session -t "$session_name" 2>/dev/null; then
+        error "会话不存在: $session_name"
+        info "运行 'ccr ${project:-}' 先创建会话"
+        return 1
+    fi
+
+    success "连接到会话: $session_name"
+
+    if type log_info &>/dev/null; then
+        log_info "连接会话: $session_name"
+    fi
+
+    exec tmux attach -t "$session_name"
+}
+
+list_sessions() {
+    if ! command -v tmux &> /dev/null; then
+        error "未检测到 tmux"
+        return 1
+    fi
+
+    if ! tmux list-sessions 2>/dev/null; then
+        info "没有活动的 tmux 会话"
+        return 0
+    fi
+}
+
+kill_session() {
+    local project="${1:-}"
+    local session_name=""
+
+    session_name=$(get_session_name "$project")
+
+    if ! tmux has-session -t "$session_name" 2>/dev/null; then
+        error "会话不存在: $session_name"
+        return 1
+    fi
+
+    read -p "确定要结束会话 '$session_name'? (y/n) " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        tmux kill-session -t "$session_name"
+        success "已结束会话: $session_name"
+
+        if type log_info &>/dev/null; then
+            log_info "结束会话: $session_name"
+        fi
+    else
+        info "已取消"
+    fi
+}
+
+# ============================================
+# 更新功能
+# ============================================
+
+check_update() {
+    local current_version="${CCR_VERSION:-1.0.0}"
+    local repo_url="https://api.github.com/repos/hmydk/claude-code-phone-remote/releases/latest"
+
+    info "检查更新..."
+
+    # 检查依赖
+    if ! command -v curl &> /dev/null; then
+        error "需要 curl 来检查更新"
+        return 1
+    fi
+
+    # 获取最新版本
+    local latest_info
+    if ! latest_info=$(curl -fsSL --connect-timeout 10 "$repo_url" 2>/dev/null); then
+        warn "无法连接到 GitHub，跳过更新检查"
+        return 0
+    fi
+
+    local latest_version
+    latest_version=$(echo "$latest_info" | grep -o '"tag_name": "[^"]*"' | cut -d'"' -f4)
+
+    if [[ -z "$latest_version" ]]; then
+        warn "无法解析版本信息"
+        return 1
+    fi
+
+    # 比较版本
+    if [[ "$latest_version" == "v$current_version" ]]; then
+        success "已经是最新版本: $current_version"
+        return 0
+    fi
+
+    info "发现新版本: $latest_version (当前: $current_version)"
+    read -p "是否更新? (y/n) " -n 1 -r
+    echo
+
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        perform_update "$latest_version"
+    else
+        info "已取消更新"
+    fi
+}
+
+perform_update() {
+    local version="$1"
+    local install_url="https://raw.githubusercontent.com/hmydk/claude-code-phone-remote/main/install.sh"
+
+    info "正在更新..."
+
+    # 下载并执行安装脚本
+    if curl -fsSL "$install_url" | bash; then
+        success "更新完成！"
+        info "请重新启动终端或运行: source ~/.zshrc (或 ~/.bashrc)"
+    else
+        error "更新失败"
+        return 1
+    fi
+}
+
+# ============================================
+# 主程序
+# ============================================
+
+main() {
+    # 初始化日志
+    if type init_logging &>/dev/null; then
+        init_logging
+        log_info "ccr 启动: $*"
+    fi
+
+    # 加载项目配置
+    if ! load_projects; then
+        return 1
+    fi
+
+    # 解析参数
+    case "${1:-}" in
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        -v|--version)
+            show_version
+            exit 0
+            ;;
+        -l|--list)
+            list_projects
+            exit 0
+            ;;
+        -a|--add)
+            add_project "${2:-}" "${3:-}"
+            exit 0
+            ;;
+        -r|--remove)
+            remove_project "${2:-}"
+            exit 0
+            ;;
+        -c|--connect)
+            connect_session "${2:-}"
+            exit 0
+            ;;
+        -u|--update)
+            check_update
+            exit 0
+            ;;
+        -s|--sessions)
+            list_sessions
+            exit 0
+            ;;
+        -k|--kill)
+            kill_session "${2:-}"
+            exit 0
+            ;;
+        "")
+            launch_ccr ""
+            ;;
+        -*)
+            error "未知选项: $1"
+            show_help
+            exit 1
+            ;;
+        *)
+            launch_ccr "$1"
+            ;;
+    esac
+}
+
+main "$@"

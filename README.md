@@ -31,12 +31,18 @@
 
 ```bash
 # 克隆项目
-git clone https://github.com/yourusername/claude-code-phone-remote.git
+git clone https://github.com/hmydk/claude-code-phone-remote.git
 cd claude-code-phone-remote
 
 # 运行安装脚本
 chmod +x install.sh
 ./install.sh
+```
+
+**安装选项：**
+```bash
+./install.sh --dry-run    # 预览将要执行的操作
+./install.sh --force      # 强制重新安装（覆盖现有配置）
 ```
 
 安装脚本会自动完成以下工作：
@@ -46,17 +52,18 @@ chmod +x install.sh
 4. 配置 SSH
 5. 创建 `ccr` 多项目启动工具
 6. 创建 tmux 配置文件
+7. 安装自动补全（Bash/Zsh）
 
 ### 第二步：配置你的项目
 
 安装完成后，配置你要管理的项目：
 
 ```bash
-# 方法1: 使用命令添加项目
+# 使用命令添加项目
 ccr --add myproject ~/projects/myproject
 ccr --add work ~/work/project
 
-# 方法2: 直接编辑配置文件
+# 或直接编辑配置文件
 vim ~/.ccr-projects
 ```
 
@@ -131,11 +138,29 @@ ccr [选项] [项目名称|路径]
 | `ccr` | 启动默认项目（home 目录） |
 | `ccr myproject` | 启动名为 myproject 的项目 |
 | `ccr /path/to/project` | 直接指定路径启动 |
-| `ccr --list` 或 `ccr -l` | 列出所有配置的项目 |
+| `ccr --list` / `ccr -l` | 列出所有配置的项目 |
 | `ccr --add name /path` | 添加新项目到配置 |
 | `ccr --remove name` | 从配置中删除项目 |
 | `ccr --connect name` | 连接到指定项目的会话 |
-| `ccr --help` 或 `ccr -h` | 显示帮助信息 |
+| `ccr --sessions` / `ccr -s` | 列出所有 tmux 会话 |
+| `ccr --kill name` / `ccr -k name` | 结束指定会话 |
+| `ccr --update` / `ccr -u` | 检查并更新 ccr |
+| `ccr --version` / `ccr -v` | 显示版本信息 |
+| `ccr --help` / `ccr -h` | 显示帮助信息 |
+
+### 自动补全
+
+ccr 支持 Bash 和 Zsh 自动补全：
+
+```bash
+# 输入 ccr 后按 Tab 补全项目名
+ccr my<Tab>
+# 自动补全为: ccr myproject
+
+# 补全选项
+ccr --<Tab>
+# 显示: --add --connect --help --kill --list --remove --sessions --update --version
+```
 
 ### 示例流程
 
@@ -195,9 +220,57 @@ tool=/Users/me/dev/tool
 
 编辑此文件可以手动管理项目。
 
-### 电脑端详细配置
+---
 
-#### 1. 手动安装 tmux
+## 🔧 高级功能
+
+### 日志系统
+
+ccr 会自动记录操作日志到 `~/.ccr/logs/`：
+
+```bash
+# 查看今天的日志
+cat ~/.ccr/logs/ccr-$(date +%Y%m%d).log
+
+# 日志格式：[时间] [级别] 消息
+# [2024-01-15 14:30:25] [INFO] 启动会话: claude-code-myapp, 目录: /Users/me/projects/myapp
+```
+
+### 备份管理
+
+ccr 会自动备份配置文件：
+
+```bash
+# 备份存储在
+ls ~/.ccr/backups/
+# .tmux.conf.backup.20240115_143025
+# .ccr-projects.backup.20240115_143025
+
+# 只保留最近5个备份，旧的自动清理
+```
+
+### 更新 ccr
+
+```bash
+# 检查并更新到最新版本
+ccr --update
+```
+
+### 卸载
+
+```bash
+# 卸载程序（保留配置）
+./uninstall.sh
+
+# 完全卸载（删除配置和备份）
+./uninstall.sh --config --backups
+```
+
+---
+
+## 🖥️ 电脑端详细配置
+
+### 1. 手动安装 tmux
 
 **macOS:**
 ```bash
@@ -209,55 +282,69 @@ brew install tmux
 sudo apt update && sudo apt install tmux
 ```
 
-**CentOS/RHEL:**
+**CentOS/RHEL/Fedora:**
 ```bash
-sudo yum install tmux
+sudo dnf install tmux    # Fedora/RHEL 8+
+sudo yum install tmux    # CentOS/RHEL 7
 ```
 
-#### 2. 配置 tmux
+**Arch Linux:**
+```bash
+sudo pacman -S tmux
+```
 
-创建配置文件：
+### 2. 配置 tmux
+
+安装脚本会自动创建优化的 `~/.tmux.conf`：
 
 ```bash
-cat > ~/.tmux.conf << 'EOF'
 # 基础设置
-set -g mouse on
-set -g history-limit 10000
+set -g mouse on                    # 启用鼠标支持
+set -g history-limit 50000         # 历史记录限制
+set -g default-terminal "screen-256color"
 
-# 便于手机操作的快捷键
-# Ctrl+a 作为前缀键（比 Ctrl+b 更容易在手机上按）
+# 前缀键改为 Ctrl+a（手机端更容易操作）
 unbind C-b
 set -g prefix C-a
 bind C-a send-prefix
 
-# 窗口切换（滑动友好）
+# 窗口切换
 bind -n C-Left previous-window
 bind -n C-Right next-window
 
-# 状态栏设置
-set -g status-bg colour235
-set -g status-fg colour136
-set -g status-left "#[fg=green]#H"
-set -g status-right "#[fg=yellow]%H:%M"
-EOF
+# 窗格分割
+bind | split-window -h
+bind - split-window -v
 ```
 
-#### 3. 创建启动脚本
+### 3. 手动安装 ccr
+
+如果你不想使用安装脚本，可以手动安装：
 
 ```bash
-# 添加到 ~/.zshrc 或 ~/.bashrc
-alias ccr='tmux new-session -A -s claude-code -c ~ "claude"'
-alias claude-code-remote='ccr'
+# 1. 复制 ccr 脚本
+sudo cp bin/ccr /usr/local/bin/ccr
+sudo chmod +x /usr/local/bin/ccr
+
+# 2. 复制共享库
+mkdir -p ~/.ccr/lib
+cp lib/common.sh ~/.ccr/lib/common.sh
+
+# 3. 创建配置文件
+touch ~/.ccr-projects
+
+# 4. 安装自动补全（可选）
+# Bash
+sudo cp completions/ccr.bash /etc/bash_completion.d/ccr
+# Zsh
+sudo cp completions/ccr.zsh /usr/local/share/zsh/site-functions/_ccr
 ```
 
-然后重新加载：
-```bash
-source ~/.zshrc  # 或 source ~/.bashrc
-```
+---
 
-### 手机端详细配置
+## 📱 手机端详细配置
 
-#### Termius 设置优化
+### Termius 设置优化
 
 1. **键盘设置**：
    - 设置 → 键盘 → 启用 "专用键"
@@ -268,89 +355,12 @@ source ~/.zshrc  # 或 source ~/.bashrc
    - 配色方案：选择高对比度主题（推荐 Dracula 或 Monokai）
 
 3. **快捷命令**（可选）：
-   - 添加快捷命令：`ccr`
-   - 这样点击即可启动 Claude Code
+   - 添加快捷命令：`ccr --connect myproject`
+   - 这样点击即可快速连接
 
 ---
 
 ## 🎮 使用指南
-
-### ccr 命令 - 多项目管理
-
-`ccr` 是 Claude Code Phone Remote 的主命令，支持多项目管理。
-
-#### 基本用法
-
-```bash
-# 启动默认项目（home 目录）
-ccr
-
-# 启动指定项目（需在 ~/.ccr-projects 中配置）
-ccr myproject
-
-# 直接指定路径启动
-ccr /path/to/project
-```
-
-#### 项目管理
-
-```bash
-# 列出所有配置的项目
-ccr --list
-
-# 添加新项目
-ccr --add projectname /path/to/project
-
-# 删除项目
-ccr --remove projectname
-
-# 查看帮助
-ccr --help
-```
-
-#### 手机连接
-
-当从手机连接时，使用 `--connect` 参数连接到已启动的会话：
-
-```bash
-# 连接到指定项目的会话
-ccr --connect myproject
-
-# 或使用别名
-cc-connect myproject
-```
-
-#### 工作流程示例
-
-**场景1：日常开发**
-```bash
-# 在电脑上启动项目A
-ccr projectA
-
-# 断开连接（在 tmux 中按 Ctrl+a d）
-
-# 在手机上连接
-ccr --connect projectA
-```
-
-**场景2：多个项目并行**
-```bash
-# 电脑启动项目A
-ccr projectA
-# 按 Ctrl+a d 分离
-
-# 启动项目B
-ccr projectB
-# 按 Ctrl+a d 分离
-
-# 查看所有会话
-tml
-
-# 手机上可以连接到任意项目
-ccr --connect projectA
-# 或
-ccr --connect projectB
-```
 
 ### tmux 常用快捷键
 
@@ -362,6 +372,8 @@ ccr --connect projectB
 | `Ctrl+a` `d` | 分离会话（后台运行） |
 | `Ctrl+a` `[` | 滚动模式（可用方向键翻页） |
 | `Ctrl+a` `:` | 命令模式 |
+| `Ctrl+a` `r` | 重新加载配置 |
+| `Ctrl+a` `Ctrl+t` | 显示 Tailscale IP |
 
 ### Claude Code 快捷键
 
@@ -370,6 +382,7 @@ ccr --connect projectB
 | `Ctrl+c` | 中断当前操作 |
 | `Ctrl+d` | 退出 Claude Code |
 | `Ctrl+l` | 清屏 |
+| `/help` | 查看 Claude Code 帮助 |
 
 ---
 
@@ -381,10 +394,17 @@ ccr --connect projectB
 - 确认电脑和手机都连接到同一个 Tailscale 网络
 - 检查电脑的防火墙设置，允许 SSH 连接（端口 22）
 - 在电脑上测试：`tailscale ping <手机IP>`
+- 检查日志：`cat ~/.ccr/logs/ccr-$(date +%Y%m%d).log`
 
 **Q: tmux 会话丢失**
 - 检查 tmux 是否正在运行：`tmux ls`
 - 重新连接：`tmux attach -t claude-code`
+- 查看所有会话：`ccr --sessions`
+
+**Q: ccr 命令找不到**
+- 检查安装：`which ccr`
+- 重新加载 shell 配置：`source ~/.zshrc` 或 `source ~/.bashrc`
+- 重新安装：`./install.sh --force`
 
 ### 性能问题
 
@@ -392,10 +412,33 @@ ccr --connect projectB
 - 确保手机和电脑的网络稳定
 - 尝试降低 Termius 的终端刷新率
 - 关闭不必要的 tmux 窗口
+- 使用 Tailscale 的 DERP 中继检查连接质量
 
 **Q: 终端显示异常**
 - 在 Termius 中调整终端类型为 `xterm-256color`
 - 检查 tmux 的 TERM 设置：`echo $TERM`
+- 重新加载 tmux 配置：`Ctrl+a r`
+
+### 其他问题
+
+**Q: 如何查看详细日志？**
+```bash
+# 查看当天日志
+cat ~/.ccr/logs/ccr-$(date +%Y%m%d).log
+
+# 查看所有日志
+ls -la ~/.ccr/logs/
+```
+
+**Q: 如何恢复之前的配置？**
+```bash
+# 查看备份
+ls ~/.ccr/backups/
+
+# 恢复备份
+cp ~/.ccr/backups/.tmux.conf.backup.XXXX ~/.tmux.conf
+cp ~/.ccr/backups/.ccr-projects.backup.XXXX ~/.ccr-projects
+```
 
 ---
 
@@ -407,10 +450,10 @@ ccr --connect projectB
 
 ```bash
 # 电脑1
-tmux new-session -A -s claude-code-macbook
+ccr --add macbook ~/projects
 
 # 电脑2
-tmux new-session -A -s claude-code-desktop
+ccr --add desktop ~/projects
 ```
 
 ### 2. 自动启动服务
@@ -430,14 +473,8 @@ cat > ~/Library/LaunchAgents/com.user.claude-code.plist << 'EOF'
     <string>com.user.claude-code</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/tmux</string>
-        <string>new-session</string>
-        <string>-d</string>
-        <string>-s</string>
-        <string>claude-code</string>
-        <string>-c</string>
-        <string>/Users/YOUR_USERNAME</string>
-        <string>claude</string>
+        <string>/usr/local/bin/ccr</string>
+        <string>myproject</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -456,6 +493,26 @@ launchctl load ~/Library/LaunchAgents/com.user.claude-code.plist
 - 使用 SSH 密钥而不是密码登录
 - 启用 Tailscale 的 ACL 限制访问
 - 定期更新 Tailscale 和 Claude Code
+- 查看日志检查异常访问：`~/.ccr/logs/`
+
+---
+
+## 📁 项目结构
+
+```
+.
+├── bin/
+│   └── ccr                 # 主命令脚本
+├── lib/
+│   └── common.sh           # 共享库（日志、重试等）
+├── completions/
+│   ├── ccr.bash           # Bash 自动补全
+│   └── ccr.zsh            # Zsh 自动补全
+├── install.sh             # 安装脚本
+├── uninstall.sh           # 卸载脚本
+├── README.md              # 说明文档
+└── LICENSE                # 许可证
+```
 
 ---
 

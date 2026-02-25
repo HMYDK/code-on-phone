@@ -1,50 +1,142 @@
 #!/bin/bash
-
+# ============================================
 # Claude Code Phone Remote - 安装脚本
-# 支持 macOS 和 Linux
+# ============================================
 
-set -e
+set -euo pipefail
 
-echo "🚀 Claude Code Phone Remote 安装脚本"
-echo "======================================"
-echo ""
+# 版本
+readonly VERSION="1.1.0"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# 颜色定义
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+# 颜色
+readonly RED='\033[0;31m'
+readonly GREEN='\033[0;32m'
+readonly YELLOW='\033[1;33m'
+readonly BLUE='\033[0;34m'
+readonly CYAN='\033[0;36m'
+readonly NC='\033[0m'
 
-# 检测操作系统
-OS=""
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    OS="linux"
-    if command -v apt-get &> /dev/null; then
-        DISTRO="debian"
-    elif command -v yum &> /dev/null; then
-        DISTRO="rhel"
-    elif command -v pacman &> /dev/null; then
-        DISTRO="arch"
+# 配置
+DRY_RUN=false
+INSTALL_DIR="/usr/local/bin"
+LIB_DIR="${HOME}/.ccr"
+FORCE=false
+
+# ============================================
+# 输出函数
+# ============================================
+
+info() { echo -e "${BLUE}ℹ️  $*${NC}"; }
+success() { echo -e "${GREEN}✅ $*${NC}"; }
+warn() { echo -e "${YELLOW}⚠️  $*${NC}"; }
+error() { echo -e "${RED}❌ $*${NC}" >&2; }
+header() { echo -e "${CYAN}$*${NC}"; }
+
+# ============================================
+# 重试机制
+# ============================================
+
+retry() {
+    local retries="${1:-3}"
+    local delay="${2:-2}"
+    shift 2
+    local attempt=1
+
+    while [[ $attempt -le $retries ]]; do
+        if "$@" 2>/dev/null; then
+            return 0
+        fi
+
+        if [[ $attempt -lt $retries ]]; then
+            warn "命令失败，${delay}秒后重试 (尝试 $attempt/$retries)..."
+            sleep "$delay"
+        fi
+        ((attempt++))
+    done
+
+    return 1
+}
+
+# ============================================
+# 操作系统检测
+# ============================================
+
+detect_os() {
+    if [[ "$OSTYPE" == "linux-gnu"* ]]; then
+        echo "linux"
+    elif [[ "$OSTYPE" == "darwin"* ]]; then
+        echo "macos"
     else
-        DISTRO="unknown"
+        echo "unknown"
     fi
-elif [[ "$OSTYPE" == "darwin"* ]]; then
-    OS="macos"
-else
-    echo -e "${RED}❌ 不支持的操作系统: $OSTYPE${NC}"
-    exit 1
-fi
+}
 
-echo "📋 检测到操作系统: $OS"
-echo ""
+detect_distro() {
+    if [[ "$OSTYPE" == "linux-gnu"* ]]; then
+        if command -v apt-get &> /dev/null; then
+            echo "debian"
+        elif command -v dnf &> /dev/null; then
+            echo "rhel"
+        elif command -v yum &> /dev/null; then
+            echo "rhel"
+        elif command -v pacman &> /dev/null; then
+            echo "arch"
+        elif command -v zypper &> /dev/null; then
+            echo "suse"
+        else
+            echo "unknown"
+        fi
+    else
+        echo "macos"
+    fi
+}
 
-# ==================== 函数定义 ====================
+OS=$(detect_os)
+DISTRO=$(detect_distro)
+
+# ============================================
+# Dry-run 执行
+# ============================================
+
+run() {
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] $*"
+    else
+        "$@"
+    fi
+}
+
+run_sudo() {
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] sudo $*"
+    else
+        sudo "$@"
+    fi
+}
+
+# ============================================
+# 安装步骤
+# ============================================
 
 install_homebrew() {
-    if ! command -v brew &> /dev/null; then
-        echo -e "${YELLOW}⏳ 正在安装 Homebrew...${NC}"
-        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    if [[ "$OS" != "macos" ]]; then
+        return 0
+    fi
 
+    if command -v brew &> /dev/null; then
+        success "Homebrew 已安装"
+        return 0
+    fi
+
+    info "正在安装 Homebrew..."
+
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] 安装 Homebrew"
+        return 0
+    fi
+
+    if retry 3 5 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"; then
         # 添加 Homebrew 到 PATH
         if [[ -f ~/.zshrc ]]; then
             echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zshrc
@@ -53,115 +145,171 @@ install_homebrew() {
             echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.bashrc
             eval "$(/opt/homebrew/bin/brew shellenv)"
         fi
-        echo -e "${GREEN}✅ Homebrew 安装完成${NC}"
+        success "Homebrew 安装完成"
     else
-        echo -e "${GREEN}✅ Homebrew 已安装${NC}"
+        error "Homebrew 安装失败"
+        return 1
     fi
 }
 
 install_tmux() {
     if command -v tmux &> /dev/null; then
-        echo -e "${GREEN}✅ tmux 已安装 (版本: $(tmux -V))${NC}"
-        return
+        success "tmux 已安装 ($(tmux -V))"
+        return 0
     fi
 
-    echo -e "${YELLOW}⏳ 正在安装 tmux...${NC}"
+    info "正在安装 tmux..."
 
     case $OS in
         macos)
-            brew install tmux
+            if [[ "$DRY_RUN" == true ]]; then
+                echo "[DRY-RUN] brew install tmux"
+            else
+                retry 3 2 brew install tmux
+            fi
             ;;
         linux)
             case $DISTRO in
                 debian)
-                    sudo apt-get update
-                    sudo apt-get install -y tmux
+                    if [[ "$DRY_RUN" == true ]]; then
+                        echo "[DRY-RUN] apt-get update && apt-get install -y tmux"
+                    else
+                        run_sudo apt-get update
+                        run_sudo apt-get install -y tmux
+                    fi
                     ;;
                 rhel)
-                    sudo yum install -y tmux
+                    if [[ "$DRY_RUN" == true ]]; then
+                        echo "[DRY-RUN] yum install -y tmux"
+                    else
+                        run_sudo yum install -y tmux || run_sudo dnf install -y tmux
+                    fi
                     ;;
                 arch)
-                    sudo pacman -S --noconfirm tmux
+                    if [[ "$DRY_RUN" == true ]]; then
+                        echo "[DRY-RUN] pacman -S --noconfirm tmux"
+                    else
+                        run_sudo pacman -S --noconfirm tmux
+                    fi
                     ;;
                 *)
-                    echo -e "${RED}❌ 无法自动安装 tmux，请手动安装${NC}"
-                    exit 1
+                    error "不支持的 Linux 发行版，请手动安装 tmux"
+                    return 1
                     ;;
             esac
             ;;
+        *)
+            error "不支持的操作系统"
+            return 1
+            ;;
     esac
 
-    echo -e "${GREEN}✅ tmux 安装完成${NC}"
+    success "tmux 安装完成"
 }
 
 install_tailscale() {
     if command -v tailscale &> /dev/null; then
-        echo -e "${GREEN}✅ Tailscale 已安装${NC}"
-        return
+        success "Tailscale 已安装"
+        return 0
     fi
 
-    echo -e "${YELLOW}⏳ 正在安装 Tailscale...${NC}"
+    info "正在安装 Tailscale..."
 
     case $OS in
         macos)
-            brew install tailscale
-            echo -e "${YELLOW}⚠️  请在系统偏好设置中启动 Tailscale${NC}"
+            if [[ "$DRY_RUN" == true ]]; then
+                echo "[DRY-RUN] brew install tailscale"
+            else
+                retry 3 2 brew install tailscale
+                warn "请在系统偏好设置中启动 Tailscale"
+            fi
             ;;
         linux)
-            curl -fsSL https://tailscale.com/install.sh | sh
+            if [[ "$DRY_RUN" == true ]]; then
+                echo "[DRY-RUN] curl -fsSL https://tailscale.com/install.sh | sh"
+            else
+                if retry 3 5 sh -c 'curl -fsSL https://tailscale.com/install.sh | sh'; then
+                    success "Tailscale 安装完成"
+                else
+                    error "Tailscale 安装失败"
+                    return 1
+                fi
+            fi
             ;;
     esac
-
-    echo -e "${GREEN}✅ Tailscale 安装完成${NC}"
 }
 
 configure_ssh() {
-    echo -e "${YELLOW}⏳ 检查 SSH 配置...${NC}"
+    info "检查 SSH 配置..."
+
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] 配置 SSH"
+        return 0
+    fi
 
     # 检查 SSH 服务
     if [[ "$OS" == "macos" ]]; then
-        if ! sudo systemsetup -getremotelogin | grep -q "On"; then
-            echo -e "${YELLOW}⚠️  正在启用远程登录 (SSH)...${NC}"
-            sudo systemsetup -setremotelogin on
+        if ! sudo systemsetup -getremotelogin 2>/dev/null | grep -q "On"; then
+            warn "正在启用远程登录 (SSH)..."
+            run_sudo systemsetup -setremotelogin on 2>/dev/null || true
         fi
     elif [[ "$OS" == "linux" ]]; then
         if command -v systemctl &> /dev/null; then
-            if ! systemctl is-active --quiet sshd; then
-                echo -e "${YELLOW}⚠️  正在启动 SSH 服务...${NC}"
-                sudo systemctl enable sshd
-                sudo systemctl start sshd
+            if ! systemctl is-active --quiet sshd 2>/dev/null; then
+                warn "正在启动 SSH 服务..."
+                run_sudo systemctl enable sshd 2>/dev/null || true
+                run_sudo systemctl start sshd 2>/dev/null || true
             fi
         fi
     fi
 
     # 检查 SSH 密钥
     if [[ ! -f ~/.ssh/id_rsa && ! -f ~/.ssh/id_ed25519 ]]; then
-        echo -e "${YELLOW}⚠️  未检测到 SSH 密钥，建议生成一个：${NC}"
-        echo "   ssh-keygen -t ed25519 -C \"your_email@example.com\""
-        echo ""
-        read -p "是否现在生成 SSH 密钥? (y/n) " -n 1 -r
-        echo
-        if [[ $REPLY =~ ^[Yy]$ ]]; then
-            ssh-keygen -t ed25519 -C "claude-code-remote"
-            echo -e "${GREEN}✅ SSH 密钥已生成${NC}"
+        warn "未检测到 SSH 密钥，建议生成一个:"
+        info "ssh-keygen -t ed25519 -C \"your_email@example.com\""
+
+        if [[ -t 0 ]]; then
+            read -p "是否现在生成 SSH 密钥? (y/n) " -n 1 -r
+            echo
+            if [[ $REPLY =~ ^[Yy]$ ]]; then
+                ssh-keygen -t ed25519 -C "claude-code-remote"
+                success "SSH 密钥已生成"
+            fi
         fi
     else
-        echo -e "${GREEN}✅ SSH 密钥已存在${NC}"
+        success "SSH 密钥已存在"
     fi
 
-    echo -e "${GREEN}✅ SSH 配置完成${NC}"
+    success "SSH 配置完成"
+}
+
+backup_file() {
+    local file="$1"
+    if [[ -f "$file" ]]; then
+        local backup_dir="${HOME}/.ccr/backups"
+        mkdir -p "$backup_dir"
+        local backup="${backup_dir}/$(basename "$file").backup.$(date +%Y%m%d_%H%M%S)"
+        cp "$file" "$backup"
+
+        # 清理旧备份（保留最近5个）
+        find "$backup_dir" -name "$(basename "$file").backup.*" -type f | sort -r | tail -n +6 | xargs -r rm -f
+
+        info "已备份 $file"
+    fi
 }
 
 configure_tmux() {
-    echo -e "${YELLOW}⏳ 配置 tmux...${NC}"
+    info "配置 tmux..."
 
-    # 备份现有配置
-    if [[ -f ~/.tmux.conf ]]; then
-        cp ~/.tmux.conf ~/.tmux.conf.backup.$(date +%Y%m%d_%H%M%S)
-        echo -e "${YELLOW}⚠️  已备份现有 tmux 配置${NC}"
+    backup_file ~/.tmux.conf
+
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] 写入 ~/.tmux.conf"
+        success "tmux 配置完成"
+        return 0
     fi
 
-    # 创建新配置
+    # 使用 cat 和 EOF 避免引号转义问题
     cat > ~/.tmux.conf << 'EOF'
 # ============================================
 # Claude Code Phone Remote - tmux 配置
@@ -208,13 +356,11 @@ set -g status-left '#[fg=green](#S) #(whoami)@#H#[default]'
 set -g status-right '#[fg=yellow]%H:%M %d-%b-%y#[default]'
 
 # 窗口样式
-set -g window-status-current-bg colour238
-set -g window-status-current-fg colour81
+set -g window-status-current-style bg=colour238,fg=colour81
 set -g window-status-current-format ' #I:#W '
 
 # 消息样式
-set -g message-bg colour235
-set -g message-fg colour166
+set -g message-style bg=colour235,fg=colour166
 
 # 滚动和复制模式
 setw -g mode-keys vi
@@ -225,16 +371,37 @@ bind-key -T copy-mode-vi y send-keys -X copy-selection-and-cancel
 set -g base-index 1
 setw -g pane-base-index 1
 set -g renumber-windows on
+
+# ============================================
+# Claude Code 集成
+# ============================================
+
+# 快速发送命令到 Claude Code
+bind-key C-c send-keys 'claude ' \; send-keys C-a
+
+# 显示 Tailscale IP
+bind-key C-t run-shell 'tmux display-message "Tailscale IP: $(tailscale ip -4 2>/dev/null || echo N/A)"'
 EOF
 
-    echo -e "${GREEN}✅ tmux 配置完成${NC}"
+    success "tmux 配置完成"
 }
 
 setup_project_config() {
-    echo -e "${YELLOW}⏳ 创建项目配置文件...${NC}"
+    info "创建项目配置文件..."
 
-    if [[ ! -f ~/.ccr-projects ]]; then
-        cat > ~/.ccr-projects << 'EOF'
+    if [[ -f ~/.ccr-projects ]] && [[ "$FORCE" != true ]]; then
+        success "项目配置文件已存在"
+        return 0
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] 创建 ~/.ccr-projects"
+        return 0
+    fi
+
+    mkdir -p "$LIB_DIR"
+
+    cat > ~/.ccr-projects << 'EOF'
 # ============================================
 # Claude Code Phone Remote - 项目配置
 # ============================================
@@ -248,280 +415,112 @@ default=~
 
 # 在此添加你的项目:
 EOF
-        echo -e "${GREEN}✅ 项目配置文件已创建: ~/.ccr-projects${NC}"
+
+    success "项目配置文件已创建: ~/.ccr-projects"
+}
+
+setup_ccr() {
+    info "安装 ccr 命令..."
+
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] 安装 ccr 到 $INSTALL_DIR"
+        return 0
+    fi
+
+    # 创建 lib 目录
+    mkdir -p "$LIB_DIR/lib"
+
+    # 复制 lib/common.sh
+    if [[ -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
+        cp "${SCRIPT_DIR}/lib/common.sh" "$LIB_DIR/lib/common.sh"
+    fi
+
+    # 复制 ccr 脚本
+    if [[ -f "${SCRIPT_DIR}/bin/ccr" ]]; then
+        cp "${SCRIPT_DIR}/bin/ccr" /tmp/ccr
+        chmod +x /tmp/ccr
+        run_sudo mv /tmp/ccr "$INSTALL_DIR/ccr"
     else
-        echo -e "${GREEN}✅ 项目配置文件已存在${NC}"
-    fi
-}
-
-setup_ccr_script() {
-    echo -e "${YELLOW}⏳ 安装 ccr 命令脚本...${NC}"
-
-    # 创建 ccr 脚本
-    cat > /tmp/ccr << 'EOF'
-#!/bin/bash
-
-# Claude Code Phone Remote - 主启动脚本
-# 支持多项目管理
-
-set -e
-
-CONFIG_FILE="$HOME/.ccr-projects"
-
-# 颜色定义
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
-
-# 显示帮助
-show_help() {
-    cat << 'HELP'
-Claude Code Phone Remote - 多项目启动工具
-
-用法: ccr [选项] [项目名称|路径]
-
-选项:
-  -h, --help          显示帮助信息
-  -l, --list          列出所有配置的项目
-  -a, --add <名称> <路径>  添加项目到配置
-  -r, --remove <名称>      从配置中删除项目
-  -c, --connect <名称>     连接到指定项目的会话（从手机恢复时使用）
-
-参数:
-  项目名称             在 ~/.ccr-projects 中配置的项目名称
-  路径                直接指定项目路径
-
-示例:
-  ccr                          启动默认项目（home 目录）
-  ccr myproject               启动名为 myproject 的项目
-  ccr /path/to/project        启动指定路径的项目
-  ccr --add myproject ~/projects/myproject   添加项目配置
-  ccr --list                  列出所有配置的项目
-  ccr --connect myproject     连接到 myproject 的现有会话
-
-HELP
-}
-
-# 加载项目配置
-load_projects() {
-    declare -gA PROJECTS
-    PROJECTS["default"]="~"
-
-    if [[ -f "$CONFIG_FILE" ]]; then
-        while IFS='=' read -r name path; do
-            # 跳过注释和空行
-            [[ "$name" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "$name" ]] && continue
-            # 去除首尾空格
-            name=$(echo "$name" | xargs)
-            path=$(echo "$path" | xargs)
-            [[ -n "$name" && -n "$path" ]] && PROJECTS["$name"]="$path"
-        done < "$CONFIG_FILE"
-    fi
-}
-
-# 列出所有项目
-list_projects() {
-    echo -e "${BLUE}已配置的项目:${NC}"
-    echo ""
-    printf "  %-20s %s\n" "名称" "路径"
-    printf "  %-20s %s\n" "--------------------" "------------------------------"
-    for name in "${!PROJECTS[@]}"; do
-        printf "  %-20s %s\n" "$name" "${PROJECTS[$name]}"
-    done
-    echo ""
-    echo -e "${YELLOW}提示: 编辑 ~/.ccr-projects 添加更多项目${NC}"
-}
-
-# 添加项目
-add_project() {
-    local name="$1"
-    local path="$2"
-
-    if [[ -z "$name" || -z "$path" ]]; then
-        echo -e "${RED}❌ 错误: 请提供项目名称和路径${NC}"
-        echo "用法: ccr --add <名称> <路径>"
-        exit 1
-    fi
-
-    # 展开路径中的 ~
-    path="${path/#\~/$HOME}"
-
-    if [[ ! -d "$path" ]]; then
-        echo -e "${YELLOW}⚠️  警告: 路径不存在: $path${NC}"
-        read -p "是否继续添加? (y/n) " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            exit 1
+        # 下载最新版本
+        warn "本地 ccr 脚本不存在，尝试下载..."
+        local download_url="https://raw.githubusercontent.com/hmydk/claude-code-phone-remote/main/bin/ccr"
+        if curl -fsSL "$download_url" -o /tmp/ccr 2>/dev/null; then
+            chmod +x /tmp/ccr
+            run_sudo mv /tmp/ccr "$INSTALL_DIR/ccr"
+        else
+            error "无法下载 ccr 脚本"
+            return 1
         fi
     fi
 
-    # 添加到配置文件
-    echo "$name=$path" >> "$CONFIG_FILE"
-    echo -e "${GREEN}✅ 已添加项目: $name -> $path${NC}"
+    success "ccr 命令已安装到 $INSTALL_DIR/ccr"
 }
 
-# 删除项目
-remove_project() {
-    local name="$1"
+setup_completions() {
+    info "安装自动补全..."
 
-    if [[ -z "$name" ]]; then
-        echo -e "${RED}❌ 错误: 请提供项目名称${NC}"
-        exit 1
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] 安装自动补全脚本"
+        return 0
     fi
 
-    if [[ "$name" == "default" ]]; then
-        echo -e "${RED}❌ 不能删除默认项目${NC}"
-        exit 1
+    # Bash 补全
+    local bash_completion_dir="/etc/bash_completion.d"
+    if [[ -d "$bash_completion_dir" ]]; then
+        if [[ -f "${SCRIPT_DIR}/completions/ccr.bash" ]]; then
+            run_sudo cp "${SCRIPT_DIR}/completions/ccr.bash" "$bash_completion_dir/ccr"
+        fi
     fi
 
-    if grep -q "^$name=" "$CONFIG_FILE" 2>/dev/null; then
-        # 使用 sed 删除对应行
-        sed -i.bak "/^$name=/d" "$CONFIG_FILE" && rm -f "$CONFIG_FILE.bak"
-        echo -e "${GREEN}✅ 已删除项目: $name${NC}"
-    else
-        echo -e "${RED}❌ 项目不存在: $name${NC}"
-        exit 1
-    fi
-}
-
-# 启动 Claude Code
-launch_ccr() {
-    local project="$1"
-    local dir=""
-    local session_name=""
-
-    # 确定项目目录和会话名
-    if [[ -z "$project" ]]; then
-        dir="${PROJECTS[\"default\"]}"
-        session_name="claude-code"
-    elif [[ -d "$project" ]]; then
-        # 直接指定了路径
-        dir="$project"
-        session_name="claude-code-$(basename "$project")"
-    elif [[ -n "${PROJECTS[$project]}" ]]; then
-        # 使用配置的项目
-        dir="${PROJECTS[$project]}"
-        session_name="claude-code-$project"
-    else
-        echo -e "${RED}❌ 未知项目: $project${NC}"
-        echo "运行 'ccr --list' 查看可用项目"
-        exit 1
+    # 添加到 ~/.bashrc
+    if [[ -f ~/.bashrc ]]; then
+        if ! grep -q "ccr completion" ~/.bashrc 2>/dev/null; then
+            echo "" >> ~/.bashrc
+            echo "# ccr completion" >> ~/.bashrc
+            echo "source <(ccr --help 2>/dev/null | head -1 >/dev/null && complete -F _ccr_complete ccr 2>/dev/null || true)" >> ~/.bashrc
+        fi
     fi
 
-    # 展开路径中的 ~
-    dir="${dir/#\~/$HOME}"
-
-    # 检查目录是否存在
-    if [[ ! -d "$dir" ]]; then
-        echo -e "${RED}❌ 目录不存在: $dir${NC}"
-        exit 1
+    # Zsh 补全
+    local zsh_completion_dir="/usr/local/share/zsh/site-functions"
+    if [[ -d "$zsh_completion_dir" ]]; then
+        if [[ -f "${SCRIPT_DIR}/completions/ccr.zsh" ]]; then
+            run_sudo cp "${SCRIPT_DIR}/completions/ccr.zsh" "$zsh_completion_dir/_ccr"
+        fi
     fi
 
-    # 启动 tmux 会话
-    echo -e "${GREEN}🚀 启动 Claude Code: $project${NC}"
-    echo -e "${BLUE}📂 项目目录: $dir${NC}"
-    echo -e "${YELLOW}📱 会话名称: $session_name${NC}"
-    echo ""
-
-    tmux new-session -A -s "$session_name" -c "$dir" "claude"
-}
-
-# 连接到现有会话
-connect_session() {
-    local project="$1"
-    local session_name=""
-
-    if [[ -z "$project" ]]; then
-        session_name="claude-code"
-    elif [[ -n "${PROJECTS[$project]}" ]]; then
-        session_name="claude-code-$project"
-    else
-        # 尝试直接作为会话名
-        session_name="claude-code-$project"
-    fi
-
-    echo -e "${GREEN}🔗 连接到会话: $session_name${NC}"
-    tmux attach -t "$session_name" 2>/dev/null || {
-        echo -e "${RED}❌ 会话不存在: $session_name${NC}"
-        echo "运行 'ccr $project' 先创建会话"
-        exit 1
-    }
-}
-
-# 主程序
-main() {
-    # 加载项目配置
-    load_projects
-
-    # 解析参数
-    case "${1:-}" in
-        -h|--help)
-            show_help
-            exit 0
-            ;;
-        -l|--list)
-            list_projects
-            exit 0
-            ;;
-        -a|--add)
-            add_project "$2" "$3"
-            exit 0
-            ;;
-        -r|--remove)
-            remove_project "$2"
-            exit 0
-            ;;
-        -c|--connect)
-            connect_session "$2"
-            exit 0
-            ;;
-        "")
-            launch_ccr ""
-            ;;
-        -*)
-            echo -e "${RED}❌ 未知选项: $1${NC}"
-            show_help
-            exit 1
-            ;;
-        *)
-            launch_ccr "$1"
-            ;;
-    esac
-}
-
-main "$@"
-EOF
-
-    # 安装脚本到 /usr/local/bin
-    chmod +x /tmp/ccr
-    sudo mv /tmp/ccr /usr/local/bin/ccr
-
-    echo -e "${GREEN}✅ ccr 命令已安装到 /usr/local/bin/ccr${NC}"
+    success "自动补全安装完成"
 }
 
 setup_aliases() {
-    echo -e "${YELLOW}⏳ 设置快捷命令...${NC}"
+    info "设置快捷命令..."
 
-    SHELL_RC=""
+    local shell_rc=""
     if [[ -f ~/.zshrc ]]; then
-        SHELL_RC="$HOME/.zshrc"
+        shell_rc="$HOME/.zshrc"
     elif [[ -f ~/.bashrc ]]; then
-        SHELL_RC="$HOME/.bashrc"
+        shell_rc="$HOME/.bashrc"
     elif [[ -f ~/.bash_profile ]]; then
-        SHELL_RC="$HOME/.bash_profile"
+        shell_rc="$HOME/.bash_profile"
     fi
 
-    if [[ -z "$SHELL_RC" ]]; then
-        SHELL_RC="$HOME/.zshrc"
-        touch "$SHELL_RC"
+    if [[ -z "$shell_rc" ]]; then
+        shell_rc="$HOME/.zshrc"
+        touch "$shell_rc"
     fi
 
-    # 检查是否已存在别名
-    if ! grep -q "# Claude Code Phone Remote" "$SHELL_RC"; then
-        cat >> "$SHELL_RC" << 'EOF'
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] 添加别名到 $shell_rc"
+        return 0
+    fi
+
+    # 检查是否已存在
+    if grep -q "# Claude Code Phone Remote" "$shell_rc" 2>/dev/null; then
+        success "快捷命令已存在"
+        return 0
+    fi
+
+    cat >> "$shell_rc" << 'EOF'
 
 # ============================================
 # Claude Code Phone Remote - 快捷命令
@@ -539,89 +538,165 @@ alias tmk='tmux kill-session -t'     # 结束会话: tmk claude-code
 # 快速连接到项目的会话
 alias cc-connect='ccr --connect'
 EOF
-        echo -e "${GREEN}✅ 快捷命令已添加到 $SHELL_RC${NC}"
+
+    success "快捷命令已添加到 $shell_rc"
+}
+
+# ============================================
+# 帮助和用法
+# ============================================
+
+show_help() {
+    cat << 'EOF'
+Claude Code Phone Remote 安装脚本
+
+用法: ./install.sh [选项]
+
+选项:
+  -h, --help      显示帮助信息
+  -v, --version   显示版本
+  -d, --dry-run   预览将要执行的操作，不实际执行
+  -f, --force     强制重新安装（覆盖现有配置）
+
+示例:
+  ./install.sh           正常安装
+  ./install.sh --dry-run 预览安装步骤
+  ./install.sh --force   强制重新安装
+
+EOF
+}
+
+show_version() {
+    echo "Claude Code Phone Remote 安装脚本版本 $VERSION"
+}
+
+# ============================================
+# 主程序
+# ============================================
+
+main() {
+    # 解析参数
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -h|--help)
+                show_help
+                exit 0
+                ;;
+            -v|--version)
+                show_version
+                exit 0
+                ;;
+            -d|--dry-run)
+                DRY_RUN=true
+                shift
+                ;;
+            -f|--force)
+                FORCE=true
+                shift
+                ;;
+            *)
+                error "未知选项: $1"
+                show_help
+                exit 1
+                ;;
+        esac
+    done
+
+    header "🚀 Claude Code Phone Remote 安装脚本"
+    echo "======================================"
+    echo ""
+
+    if [[ "$DRY_RUN" == true ]]; then
+        warn "DRY-RUN 模式：只预览操作，不实际执行"
+        echo ""
+    fi
+
+    info "检测到操作系统: $OS ($DISTRO)"
+    echo ""
+
+    # 检查 Claude Code
+    if ! command -v claude &> /dev/null; then
+        error "未检测到 Claude Code CLI"
+        info "请先安装 Claude Code: https://github.com/anthropics/claude-code"
+        exit 1
+    fi
+    success "Claude Code 已安装"
+    echo ""
+
+    # 执行安装步骤
+    if [[ "$OS" == "macos" ]]; then
+        install_homebrew
+    fi
+
+    install_tmux
+    install_tailscale
+    configure_ssh
+    configure_tmux
+    setup_project_config
+    setup_ccr
+    setup_completions
+    setup_aliases
+
+    echo ""
+    header "======================================"
+    success "安装完成！"
+    header "======================================"
+    echo ""
+
+    if [[ "$DRY_RUN" == true ]]; then
+        info "DRY-RUN 模式完成，没有实际执行任何更改"
+        echo ""
+        info "运行以下命令进行实际安装:"
+        echo "  ./install.sh"
     else
-        echo -e "${GREEN}✅ 快捷命令已存在${NC}"
+        cat << 'EOF'
+📱 接下来请在手机上操作：
+
+1. 安装 Tailscale 应用并登录
+   - iOS: App Store 搜索 Tailscale
+   - Android: Google Play 搜索 Tailscale
+
+2. 安装 Termius 应用
+   - iOS/Android: 搜索 Termius
+
+3. 在电脑上启动 Tailscale：
+   tailscale up
+
+4. 获取电脑 IP 地址：
+   tailscale ip -4
+
+5. 在 Termius 中添加主机：
+   - 主机名: 上面获取的 IP
+   - 用户名: $(whoami)
+   - 密码/密钥: 你的电脑密码
+
+💻 在电脑上使用：
+
+   ccr                          启动默认项目（home 目录）
+   ccr --add myproject ~/projects/myproject  添加新项目
+   ccr --list                   列出所有配置的项目
+   ccr myproject                启动指定项目
+   ccr --connect myproject      从手机连接到项目会话
+   ccr --help                   查看所有命令
+
+📝 配置文件：
+   项目配置: ~/.ccr-projects
+   日志目录: ~/.ccr/logs/
+   备份目录: ~/.ccr/backups/
+
+📖 更多详情请查看 README.md
+
+EOF
+
+        # 显示 Tailscale IP
+        if command -v tailscale &> /dev/null; then
+            echo "🌐 你的 Tailscale IP："
+            tailscale ip -4 2>/dev/null || echo "   (请先运行: tailscale up)"
+        fi
+
+        echo ""
+        success "祝你使用愉快！🚀"
     fi
 }
 
-print_next_steps() {
-    echo ""
-    echo "======================================"
-    echo -e "${GREEN}🎉 安装完成！${NC}"
-    echo "======================================"
-    echo ""
-    echo "📱 接下来请在手机上操作："
-    echo ""
-    echo "1. 安装 Tailscale 应用并登录"
-    echo "   - iOS: App Store 搜索 Tailscale"
-    echo "   - Android: Google Play 搜索 Tailscale"
-    echo ""
-    echo "2. 安装 Termius 应用"
-    echo "   - iOS/Android: 搜索 Termius"
-    echo ""
-    echo "3. 在电脑上启动 Tailscale："
-    echo -e "   ${YELLOW}tailscale up${NC}"
-    echo ""
-    echo "4. 获取电脑 IP 地址："
-    echo -e "   ${YELLOW}tailscale ip -4${NC}"
-    echo ""
-    echo "5. 在 Termius 中添加主机："
-    echo "   - 主机名: 上面获取的 IP"
-    echo "   - 用户名: $(whoami)"
-    echo "   - 密码: 你的电脑密码"
-    echo ""
-    echo "💻 在电脑上使用："
-    echo ""
-    echo "   ${YELLOW}ccr${NC}                          启动默认项目（home 目录）"
-    echo "   ${YELLOW}ccr --add myproject ~/projects/myproject${NC}  添加新项目"
-    echo "   ${YELLOW}ccr --list${NC}                     列出所有配置的项目"
-    echo "   ${YELLOW}ccr myproject${NC}                  启动指定项目"
-    echo "   ${YELLOW}ccr --connect myproject${NC}        从手机连接到项目会话"
-    echo "   ${YELLOW}tml${NC}                            列出所有 tmux 会话"
-    echo ""
-    echo "📝 配置文件："
-    echo "   项目配置: ~/.ccr-projects"
-    echo "   编辑此文件可手动添加/修改项目"
-    echo ""
-    echo "📖 更多详情请查看 README.md"
-    echo ""
-
-    # 显示 Tailscale IP
-    if command -v tailscale &> /dev/null; then
-        echo "🌐 你的 Tailscale IP："
-        tailscale ip -4 2>/dev/null || echo "   (请先运行: tailscale up)"
-    fi
-
-    echo ""
-    echo -e "${GREEN}祝你使用愉快！🚀${NC}"
-}
-
-# ==================== 主程序 ====================
-
-# 检查 Claude Code 是否安装
-if ! command -v claude &> /dev/null; then
-    echo -e "${RED}❌ 未检测到 Claude Code CLI${NC}"
-    echo "请先安装 Claude Code: https://github.com/anthropics/claude-code"
-    exit 1
-fi
-
-echo -e "${GREEN}✅ Claude Code 已安装${NC}"
-echo ""
-
-# macOS 需要安装 Homebrew
-if [[ "$OS" == "macos" ]]; then
-    install_homebrew
-fi
-
-# 安装必要软件
-install_tmux
-install_tailscale
-configure_ssh
-configure_tmux
-setup_project_config
-setup_ccr_script
-setup_aliases
-
-# 完成
-print_next_steps
+main "$@"
